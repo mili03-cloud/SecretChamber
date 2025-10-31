@@ -8,7 +8,9 @@
 #include <time.h>
 #include <ctype.h>
 
-#define PORT 8080
+#include "server.h"
+
+#define PORT 8081
 #define MAX_NAME_LEN 64
 #define MAX_ROLE_LEN 16
 #define MAX_MSG_LEN 4096
@@ -30,9 +32,8 @@ static sqlite3 *db = NULL;
 static sqlite3_stmt *insert_stmt = NULL;
 static sqlite3_stmt *select_stmt = NULL;
 
-static void broadcast_text(const char *message);
 
-static void add_client(struct lws *wsi) {
+void add_client(struct lws *wsi) {
     struct client *c = calloc(1, sizeof(struct client));
     if (!c) return;
     c->wsi = wsi;
@@ -44,7 +45,7 @@ static void add_client(struct lws *wsi) {
     pthread_mutex_unlock(&clients_mutex);
 }
 
-static void remove_client(struct lws *wsi) {
+void remove_client(struct lws *wsi) {
     pthread_mutex_lock(&clients_mutex);
     struct client **p = &clients_head;
     while (*p) {
@@ -59,7 +60,7 @@ static void remove_client(struct lws *wsi) {
     pthread_mutex_unlock(&clients_mutex);
 }
 
-static struct client* find_client(struct lws *wsi) {
+struct client* find_client(struct lws *wsi) {
     struct client *found = NULL;
     pthread_mutex_lock(&clients_mutex);
     struct client *p = clients_head;
@@ -74,7 +75,7 @@ static struct client* find_client(struct lws *wsi) {
     return found;
 }
 
-static void count_roles(int *readers, int *writers) {
+void count_roles(int *readers, int *writers) {
     int r=0, w=0;
     pthread_mutex_lock(&clients_mutex);
     struct client *p = clients_head;
@@ -88,7 +89,7 @@ static void count_roles(int *readers, int *writers) {
     if (writers) *writers = w;
 }
 
-static struct lws **collect_wsis(int *out_count) {
+struct lws **collect_wsis(int *out_count) {
     *out_count = 0;
     pthread_mutex_lock(&clients_mutex);
     int count = 0;
@@ -108,7 +109,7 @@ static struct lws **collect_wsis(int *out_count) {
     return arr;
 }
 
-static int init_db(const char *filename) {
+int init_db(const char *filename) {
     int rc = sqlite3_open(filename, &db);
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Cannot open sqlite db '%s': %s\n", filename, sqlite3_errmsg(db));
@@ -136,12 +137,10 @@ static int init_db(const char *filename) {
         return -1;
     }
 
-    // ADD THIS: clear the history table so history only persists per run
     rc = sqlite3_exec(db, "DELETE FROM messages;", NULL, NULL, &errmsg);
     if (rc != SQLITE_OK) {
         fprintf(stderr, "Failed to clear table: %s\n", errmsg ? errmsg : "unknown");
         sqlite3_free(errmsg);
-        // it's ok to keep going
     }
 
     const char *insert_sql = "INSERT INTO messages (username, message) VALUES (?, ?);";
@@ -168,13 +167,13 @@ static int init_db(const char *filename) {
 }
 
 
-static void close_db() {
+void close_db() {
     if (insert_stmt) { sqlite3_finalize(insert_stmt); insert_stmt = NULL; }
     if (select_stmt) { sqlite3_finalize(select_stmt); select_stmt = NULL; }
     if (db) { sqlite3_close(db); db = NULL; }
 }
 
-static int db_insert_message(const char *username, const char *message) {
+int db_insert_message(const char *username, const char *message) {
     if (!db || !insert_stmt) return -1;
     int rc;
     sqlite3_reset(insert_stmt);
@@ -191,7 +190,7 @@ static int db_insert_message(const char *username, const char *message) {
     return 0;
 }
 
-static char *db_get_history_snapshot(int limit) {
+char *db_get_history_snapshot(int limit) {
     if (!db || !select_stmt) return NULL;
     int rc;
     sqlite3_reset(select_stmt);
@@ -205,7 +204,6 @@ static char *db_get_history_snapshot(int limit) {
     while ((rc = sqlite3_step(select_stmt)) == SQLITE_ROW) {
         const unsigned char *uname = sqlite3_column_text(select_stmt, 0);
         const unsigned char *msg = sqlite3_column_text(select_stmt, 1);
-        // Removed timestamp as requested
         const char *u = uname ? (const char*)uname : "Anonymous";
         const char *m = msg ? (const char*)msg : "";
         size_t needed = strlen(u) + 2 + strlen(m) + 1;
@@ -239,7 +237,7 @@ static char *db_get_history_snapshot(int limit) {
     return out;
 }
 
-static void broadcast_counts() {
+void broadcast_counts() {
     int readers=0, writers=0;
     count_roles(&readers, &writers);
     char buf[128];
@@ -247,7 +245,7 @@ static void broadcast_counts() {
     broadcast_text(buf);
 }
 
-static void send_to_client(struct client *c, const char *msg) {
+void send_to_client(struct client *c, const char *msg) {
     if (!c || !c->wsi || !msg) return;
     size_t msg_len = strlen(msg);
     unsigned char *buf = malloc(LWS_PRE + msg_len);
@@ -257,7 +255,7 @@ static void send_to_client(struct client *c, const char *msg) {
     free(buf);
 }
 
-static void broadcast_text(const char *message) {
+void broadcast_text(const char *message) {
     if (!message) return;
     size_t msg_len = strlen(message);
     unsigned char *buf = malloc(LWS_PRE + msg_len);
@@ -275,140 +273,164 @@ static void broadcast_text(const char *message) {
     free(buf);
 }
 
-static int active_readers() {
+int active_readers() {
     int r=0,w=0;
     count_roles(&r, &w);
     return r;
 }
 
-static int active_writers() {
+int active_writers() {
     int r=0,w=0;
     count_roles(&r, &w);
     return w;
 }
 
-static int can_admit_as_reader() {
+int can_admit_as_reader() {
     return active_writers() == 0;
 }
 
-static int can_admit_as_writer() {
+int can_admit_as_writer() {
     return active_writers() == 0 && active_readers() == 0;
 }
+
+void handle_username_message(struct client *c, char *msg) {
+    char *uname = msg + 9;
+    while (*uname == ' ' || *uname == '\t') uname++;
+    snprintf(c->username, MAX_NAME_LEN, "%s", uname);
+}
+
+void handle_role_message(struct client *c, char *msg) {
+    char *r = msg + 5;
+    while (*r == ' ' || *r == '\t') r++;
+    if (strcasecmp(r, "WRITER") == 0) {
+        if (can_admit_as_writer()) {
+            snprintf(c->role, MAX_ROLE_LEN, "WRITER");
+            pthread_rwlock_rdlock(&history_lock);
+            char *snap = db_get_history_snapshot(HISTORY_LIMIT);
+            pthread_rwlock_unlock(&history_lock);
+            if (snap) {
+                send_to_client(c, snap);
+                free(snap);
+            }
+            send_to_client(c, "ROLE_CONFIRMED:writer");
+            char sysmsg[200];
+            snprintf(sysmsg, sizeof(sysmsg), "System: %s joined as Writer", c->username);
+            broadcast_text(sysmsg);
+        } else {
+            send_to_client(c, "ROLE_DENIED:A writer or readers are already inside.");
+        }
+    } else {
+        if (can_admit_as_reader()) {
+            snprintf(c->role, MAX_ROLE_LEN, "READER");
+            pthread_rwlock_rdlock(&history_lock);
+            char *snap = db_get_history_snapshot(HISTORY_LIMIT);
+            pthread_rwlock_unlock(&history_lock);
+            if (snap) {
+                send_to_client(c, snap);
+                free(snap);
+            }
+            send_to_client(c, "ROLE_CONFIRMED:reader");
+            char sysmsg[200];
+            snprintf(sysmsg, sizeof(sysmsg), "System: %s joined as Reader", c->username);
+            broadcast_text(sysmsg);
+        } else {
+            send_to_client(c, "ROLE_DENIED:A writer is already inside.");
+        }
+    }
+    broadcast_counts();
+}
+
+void handle_history_message(struct client *c) {
+    pthread_rwlock_rdlock(&history_lock);
+    char *snap = db_get_history_snapshot(HISTORY_LIMIT);
+    pthread_rwlock_unlock(&history_lock);
+    if (snap) {
+        send_to_client(c, snap);
+        free(snap);
+    } else {
+        send_to_client(c, "");
+    }
+}
+
+void handle_chat_message(struct client *c, char *msg) {
+    if (strcasecmp(c->role, "WRITER") != 0) {
+        char err[200];
+        snprintf(err, sizeof(err), "System: You are a READER — you cannot send messages.");
+        send_to_client(c, err);
+    } else {
+        char out[MAX_MSG_LEN];
+        time_t now = time(NULL);
+        struct tm *tm_info = localtime(&now);
+        char timestr[32];
+        strftime(timestr, sizeof(timestr), "%Y-%m-%d %H:%M:%S", tm_info);
+
+        snprintf(out, sizeof(out), "%s: %s (%s)", c->username[0] ? c->username : "Anon", msg, timestr);
+
+        pthread_rwlock_wrlock(&history_lock);
+        if (db_insert_message(c->username, msg) != 0) {
+            fprintf(stderr, "Warning: failed to insert message into DB\n");
+        }
+        pthread_rwlock_unlock(&history_lock);
+
+        broadcast_text(out);
+    }
+}
+
+
+void handle_connect(struct lws *wsi) {
+    add_client(wsi);
+}
+
+void handle_receive(struct lws *wsi, void *in, size_t len) {
+    char *msg = malloc(len + 1);
+    if (!msg) return;
+    memcpy(msg, in, len);
+    msg[len] = '\0';
+    struct client *c = find_client(wsi);
+    if (!c) { free(msg); return; }
+
+    if (strncmp(msg, "username:", 9) == 0) {
+        handle_username_message(c, msg);
+    } else if (strncmp(msg, "role:", 5) == 0) {
+        handle_role_message(c, msg);
+    } else if (strncmp(msg, "get_history", 11) == 0) {
+        handle_history_message(c);
+    } else {
+        handle_chat_message(c, msg);
+    }
+    free(msg);
+}
+
+void handle_close(struct lws *wsi) {
+    struct client *c = find_client(wsi);
+    if (c && strcasecmp(c->role, "WRITER") == 0) {
+        char sysmsg[200];
+        snprintf(sysmsg, sizeof(sysmsg), "System: %s disconnected.", c->username);
+        remove_client(wsi);
+        broadcast_text(sysmsg);
+        broadcast_counts();
+    } else {
+        remove_client(wsi);
+        broadcast_counts();
+    }
+}
+
 
 static int ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
                        void *user, void *in, size_t len) {
     (void)user;
     switch (reason) {
-        case LWS_CALLBACK_ESTABLISHED: {
-            add_client(wsi);
+        case LWS_CALLBACK_ESTABLISHED:
+            handle_connect(wsi);
             break;
-        }
-        case LWS_CALLBACK_RECEIVE: {
-            char *msg = malloc(len + 1);
-            if (!msg) break;
-            memcpy(msg, in, len);
-            msg[len] = '\0';
-            struct client *c = find_client(wsi);
-            if (!c) { free(msg); break; }
-
-            if (strncmp(msg, "username:", 9) == 0) {
-                char *uname = msg + 9;
-                while (*uname == ' ' || *uname == '\t') uname++;
-                snprintf(c->username, MAX_NAME_LEN, "%s", uname);
-            } else if (strncmp(msg, "role:", 5) == 0) {
-                char *r = msg + 5;
-                while (*r == ' ' || *r == '\t') r++;
-                if (strcasecmp(r, "WRITER") == 0) {
-                    if (can_admit_as_writer()) {
-                        snprintf(c->role, MAX_ROLE_LEN, "WRITER");
-                        // Send history BEFORE confirming role
-                        pthread_rwlock_rdlock(&history_lock);
-                        char *snap = db_get_history_snapshot(HISTORY_LIMIT);
-                        pthread_rwlock_unlock(&history_lock);
-                        if (snap) {
-                            send_to_client(c, snap);
-                            free(snap);
-                        }
-                        // Confirm role
-                        send_to_client(c, "ROLE_CONFIRMED:writer");
-                        char sysmsg[200];
-                        snprintf(sysmsg, sizeof(sysmsg), "System: %s joined as Writer", c->username);
-                        broadcast_text(sysmsg);
-                    } else {
-                        send_to_client(c, "ROLE_DENIED:A writer or readers are already inside.");
-                    }
-                } else {
-                    if (can_admit_as_reader()) {
-                        snprintf(c->role, MAX_ROLE_LEN, "READER");
-                        pthread_rwlock_rdlock(&history_lock);
-                        char *snap = db_get_history_snapshot(HISTORY_LIMIT);
-                        pthread_rwlock_unlock(&history_lock);
-                        if (snap) {
-                            send_to_client(c, snap);
-                            free(snap);
-                        }
-                        send_to_client(c, "ROLE_CONFIRMED:reader");
-                        char sysmsg[200];
-                        snprintf(sysmsg, sizeof(sysmsg), "System: %s joined as Reader", c->username);
-                        broadcast_text(sysmsg);
-                    } else {
-                        send_to_client(c, "ROLE_DENIED:A writer is already inside.");
-                    }
-                }
-                broadcast_counts();
-            } else if (strncmp(msg, "get_history", 11) == 0) {
-                pthread_rwlock_rdlock(&history_lock);
-                char *snap = db_get_history_snapshot(HISTORY_LIMIT);
-                pthread_rwlock_unlock(&history_lock);
-                if (snap) {
-                    send_to_client(c, snap);
-                    free(snap);
-                } else {
-                    send_to_client(c, "");
-                }
-            } else {
-                if (strcasecmp(c->role, "WRITER") != 0) {
-                    char err[200];
-                    snprintf(err, sizeof(err), "System: You are a READER — you cannot send messages.");
-                    send_to_client(c, err);
-                } else {
-                    char out[MAX_MSG_LEN];
-                    // Generate timestamp string
-                    time_t now = time(NULL);
-                    struct tm *tm_info = localtime(&now);
-                    char timestr[32];
-                    strftime(timestr, sizeof(timestr), "%Y-%m-%d %H:%M:%S", tm_info);
-
-                    // Include timestamp in broadcast message!
-                    snprintf(out, sizeof(out), "%s: %s (%s)", c->username[0] ? c->username : "Anon", msg, timestr);
-
-                    pthread_rwlock_wrlock(&history_lock);
-                    if (db_insert_message(c->username, msg) != 0) {
-                        fprintf(stderr, "Warning: failed to insert message into DB\n");
-                    }
-                    pthread_rwlock_unlock(&history_lock);
-
-                    broadcast_text(out);
-                }
-            }
-            free(msg);
+        case LWS_CALLBACK_RECEIVE:
+            handle_receive(wsi, in, len);
             break;
-        }
-        case LWS_CALLBACK_CLOSED: {
-            struct client *c = find_client(wsi);
-            if (c && strcasecmp(c->role, "WRITER") == 0) {
-                char sysmsg[200];
-                snprintf(sysmsg, sizeof(sysmsg), "System: %s disconnected.", c->username);
-                remove_client(wsi);
-                broadcast_text(sysmsg);
-                broadcast_counts();
-            } else {
-                remove_client(wsi);
-                broadcast_counts();
-            }
+        case LWS_CALLBACK_CLOSED:
+            handle_close(wsi);
             break;
-        }
-        default: break;
+        default:
+            break;
     }
     return 0;
 }
