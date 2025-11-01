@@ -1,0 +1,10 @@
+# Compiled binaries
+server
+
+# Log files
+*.log
+
+# SQLite database files
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
